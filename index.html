@@ -180,7 +180,7 @@ footer a{color:inherit}
 
   <footer>
     <div>Live data: PID GTFS-realtime feed (api.golemio.cz), about 4 MB per refresh. <span id="usage" class="num"></span></div>
-    <div>How it predicts: from where the bus is now (GPS), it adds up how long each remaining stop-to-stop stretch took in the last 20 minutes. That uses every 58 and every bus line sharing the stretch (136, 201, 195, 110 and others), and extends each stretch's trend to when the bus gets there. A trolleybus standing still between stops, or overdue at its next stop, counts as held up. One that hasn't left the terminus yet can't leave before its previous trip ends plus a 2-minute turnaround. The leave time uses the early end of the range, so you're less likely to miss the bus.</div>
+    <div>How it predicts: from where the bus is now (GPS), it adds up how long each remaining stop-to-stop stretch took in the last 20 minutes. That uses every 58 and every bus line sharing the stretch (136, 201, 195, 110 and others), and extends each stretch's trend to when the bus gets there. A trolleybus standing still between stops, or overdue at its next stop, counts as held up. One that hasn't left the terminus yet can't leave before its previous trip ends plus a 2-minute turnaround. Each prediction is then shifted by how far off it has been at that lead time on past mornings (from the accuracy log below). The leave time uses the early end of the range, so you're less likely to miss the bus.</div>
     <div id="ttInfo"></div>
   </footer>
 </div>
@@ -621,7 +621,7 @@ function logPredictions(upcoming, now) {
     if (!p || I.mode === 'timetable') continue;
     const lead = (p.eta - now) / MIN, b = BUCKETS.find(([, lo, hi]) => lead >= lo && lead < hi);
     if (!b || accLog.some(x => x.k === I.key && x.b === b[0])) continue;
-    accLog.push({ k: I.key, s: I.S, b: b[0], t: now, m: I.mode, e: Math.round(p.eta), lo: Math.round(p.early), hi: Math.round(p.late), p: p.pid != null ? Math.round(p.pid) : null, a: null });
+    accLog.push({ k: I.key, s: I.S, b: b[0], t: now, m: I.mode, e: Math.round(p.eta), lo: Math.round(p.early), hi: Math.round(p.late), p: p.pid != null ? Math.round(p.pid) : null, c: Math.round(p.corr || 0), a: null });
     changed = true;
   }
   for (const x of accLog) if (x.a == null && obs[x.k] && obs[x.k].at) { x.a = Math.round(obs[x.k].at); changed = true; }
@@ -631,6 +631,32 @@ function logPredictions(upcoming, now) {
   if (changed || accLog.length !== before) store.set('b58.acc', accLog);
 }
 const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), i = b.length >> 1; return b.length % 2 ? b[i] : (b[i - 1] + b[i]) / 2; };
+// Learned shift: 10–15 min ahead the bus has tended to come later than predicted (morning delays keep growing
+// beyond what the last 20 minutes show). Shift each prediction by the median miss logged for that lead time,
+// shrunk toward zero while few buses are checked. Uses the unshifted prediction (e − c) so the shift can't feed on itself.
+function shiftModel(now) {
+  const done = accLog.filter(x => x.a != null && x.t > now - 30 * 86400e3 && x.m !== 'timetable');
+  const pts = BUCKETS.map(([b]) => {
+    const err = done.filter(x => x.b === b).map(x => (x.a - (x.e - (x.c || 0))) / 1000), n = err.length;
+    return [b, n ? median(err) * n / (n + 3) : 0];
+  });
+  return {
+    n: new Set(done.map(x => x.k)).size,
+    at(lead) { // lead in minutes -> shift in ms
+      let s;
+      if (lead <= pts[0][0]) s = pts[0][1];
+      else if (lead >= pts[pts.length - 1][0]) s = pts[pts.length - 1][1];
+      else { const i = pts.findIndex(q => q[0] > lead), [b0, s0] = pts[i - 1], [b1, s1] = pts[i]; s = s0 + (s1 - s0) * (lead - b0) / (b1 - b0); }
+      return Math.max(-60, Math.min(180, s)) * 1000;
+    },
+  };
+}
+function applyShift(p, now, sm) {
+  const c = sm.at((p.eta - now) / MIN), eta = Math.max(p.eta + c, now + 30e3);
+  p.corr = eta - p.eta; p.D += p.corr / 1000;
+  p.early = Math.max(now, p.early + p.corr); p.late += p.corr; p.eta = eta;
+  return p;
+}
 const secTxt = s => s == null ? '–' : (Math.abs(s) < 60 ? Math.round(Math.abs(s)) + ' s' : mmss(Math.abs(s)));
 const sgn = s => s == null ? '–' : (s > 0 ? '+' : s < 0 ? '−' : '') + secTxt(s);
 function renderAcc() {
@@ -665,8 +691,8 @@ function renderAcc() {
 }
 function accCsv() {
   const t = ms => ms == null ? '' : (() => { const p = parts(ms); return `${p.hour}:${p.minute}:${p.second}`; })();
-  const rows = [['date', 'trip', 'timetabled', 'lead_min', 'logged_at', 'mode', 'predicted', 'range_from', 'range_to', 'pid', 'actual']];
-  for (const x of accLog) { const [ds, tid] = x.k.split('|'); rows.push([ds, tid, t(x.s), x.b, t(x.t), x.m, t(x.e), t(x.lo), t(x.hi), t(x.p), t(x.a)]); }
+  const rows = [['date', 'trip', 'timetabled', 'lead_min', 'logged_at', 'mode', 'predicted', 'range_from', 'range_to', 'pid', 'actual', 'shift_s']];
+  for (const x of accLog) { const [ds, tid] = x.k.split('|'); rows.push([ds, tid, t(x.s), x.b, t(x.t), x.m, t(x.e), t(x.lo), t(x.hi), t(x.p), t(x.a), Math.round((x.c || 0) / 1000)]); }
   return rows.map(r => r.join(',')).join('\n');
 }
 
@@ -681,16 +707,19 @@ function compute(now) {
   sharedObs();
   pruneObs(now); pruneSeg(now);
   store.set('b58.obs', obs); store.set('b58.seg', segObs);
-  const ctx = { factor: roadFactor(now) };
+  const ctx = { factor: roadFactor(now) }, sm = shiftModel(now);
   // timetable-only trips that should already be running but report nothing: show at their timetable time, no prediction
   const ghost = I => I.mode === 'timetable' && now > I.start + 2 * MIN;
   const upcoming = list.filter(I => !I.passedTarget && !(ghost(I) && I.S < now - MIN))
-    .map(I => ({ I, p: I.cancelled || ghost(I) ? null : predict(I, now, ctx) }))
+    .map(I => {
+      const p = I.cancelled || ghost(I) ? null : predict(I, now, ctx);
+      return { I, p: p && I.mode !== 'timetable' ? applyShift(p, now, sm) : p };
+    })
     .sort((a, b) => (a.p ? a.p.eta : a.I.S) - (b.p ? b.p.eta : b.I.S));
   // a timetable-only trip whose start has long passed without data is unreliable; keep it but don't recommend it
   const usable = upcoming.filter(x => x.p);
   logPredictions(upcoming, now);
-  return { now, upcoming, usable, ctx };
+  return { now, upcoming, usable, ctx, shiftN: sm.n };
 }
 
 function render() {
@@ -702,7 +731,7 @@ function render() {
 
   if (!feed && !lastError) { /* first load still running */ }
   if (pick) {
-    const leave = pick.p.early - walkMs, mins = Math.floor((leave - now) / MIN);
+    const leave = pick.p.early - walkMs, mins = Math.round((leave - now) / MIN);
     $('heroLbl').textContent = 'Leave';
     $('heroBig').textContent = mins <= 0 ? 'Now' : `in ${mins} min`;
     $('heroSub').textContent = `by ${hmFloor(leave)} for the bus expected ${hmRound(pick.p.eta)} (${hmRound(pick.p.early)}–${hmRound(pick.p.late)})`;
@@ -712,6 +741,7 @@ function render() {
     else if (pick.I.mode === 'waiting') why.push('Hasn\'t departed yet, so the range is wider.');
     else if (pick.I.mode === 'timetable') why.push('No live data yet; based on how fast the road is moving now.');
     else if (pick.I.mode === 'blind') why.push('Position not reported; using PID\'s delays.');
+    if (Math.abs(pick.p.corr || 0) >= 15e3) why.push(`Includes ${sgn(pick.p.corr / 1000)} learned from ${m.shiftN} past buses.`);
     $('heroWhy').textContent = why.join(' ');
     $('heroNext').hidden = !after;
     if (after) $('heroNext').textContent = `If you miss it: next expected ${hmRound(after.p.eta)}, leave by ${hmFloor(after.p.early - walkMs)}`;

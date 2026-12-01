@@ -726,7 +726,8 @@ function compute(now) {
    Arriving earlier costs waiting time for sure; arriving later risks missing the bus, which costs the wait
    for the next one. So the buffer depends on how soon the next bus comes: a big gap behind this bus means
    play safe, a bus close behind means cut it fine. Arrival time of each bus ~ normal(eta, σ); the accuracy
-   log (Nov 2026) showed the model's range is about 2× the real spread of misses, hence σ = 0.5 × range.
+   log (Nov 2026) showed most misses within ±40 s and a few 90 s+ off that no sensible buffer can cover, so σ is
+   fitted to that core: σ = 0.33 × range (about 25 s when the bus is 5 min away).
    When a bus runs right behind another, the best plan is to aim for the second one: the first is then skipped. */
 const Phi = z => { // standard normal CDF (Abramowitz–Stegun 7.1.26)
   const t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.SQRT2), y = 1 - t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.exp(-z * z / 2);
@@ -734,7 +735,7 @@ const Phi = z => { // standard normal CDF (Abramowitz–Stegun 7.1.26)
 };
 const phi = z => Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI);
 function planStop(x, next, now) {
-  const mu = x.p.eta, s = Math.max(20e3, 0.5 * x.p.sig * 1000);
+  const mu = x.p.eta, s = Math.max(20e3, 0.33 * x.p.sig * 1000);
   const nextEta = next ? Math.max(next.p.eta, mu) : mu + 12 * MIN; // nothing known behind it: assume a long gap
   let best = null;
   for (let a = mu - 4 * s; a <= mu + s; a += 5e3) {
